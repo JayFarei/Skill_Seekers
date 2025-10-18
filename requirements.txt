@@ -1,0 +1,14 @@
+# Core dependencies
+requests>=2.32.0
+beautifulsoup4>=4.12.0
+
+# Optional: For JavaScript rendering
+selenium>=4.9.0
+webdriver-manager>=4.0.0
+
+# Optional: For enhanced anti-bot bypass
+undetected-chromedriver>=3.5.0
+setuptools>=70.0.0  # Required for Python 3.13+
+
+# Optional: For AI enhancement
+anthropic>=0.25.0  # Only if using API-based enhancement

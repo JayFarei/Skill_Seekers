@@ -1,789 +1,752 @@
 #!/usr/bin/env python3
 """
-Documentation to Claude Skill Converter
-Single tool to scrape any documentation and create high-quality Claude skills.
+Unified Documentation Scraper with Automatic Anti-Bot Bypass
+Automatically detects and bypasses protection to scrape documentation sites.
 
 Usage:
-    python3 doc_scraper.py --interactive
-    python3 doc_scraper.py --config configs/godot.json
-    python3 doc_scraper.py --url https://react.dev/ --name react
+    # Simple usage - just provide URL and name
+    python3 doc_scraper_unified.py --url https://docs.example.com --name example
+
+    # With existing config
+    python3 doc_scraper_unified.py --config configs/openai.json
+
+    # Test protection detection
+    python3 doc_scraper_unified.py --url https://platform.openai.com/docs/ --test
+
+    # Force specific strategy
+    python3 doc_scraper_unified.py --url https://docs.example.com --name example --strategy undetected
 """
 
 import os
 import sys
 import json
 import time
+import random
+import hashlib
 import re
 import argparse
-import hashlib
-import requests
+import logging
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 from collections import deque, defaultdict
+import requests
+
+# Import CloudflareBypasser if available
+try:
+    from cloudflare_bypasser import CloudflareBypasser
+    BYPASSER_AVAILABLE = True
+except ImportError:
+    BYPASSER_AVAILABLE = False
 
 
-class DocToSkillConverter:
-    def __init__(self, config):
-        self.config = config
-        self.name = config['name']
-        self.base_url = config['base_url']
-        
+class UnifiedDocScraper:
+    """Unified documentation scraper with automatic protection detection and bypass"""
+
+    def __init__(self, base_url, name=None, config=None, strategy='auto',
+                 max_pages=20, verbose=False):
+        """
+        Initialize the unified scraper
+
+        Args:
+            base_url: Base URL of the documentation
+            name: Name for the skill (auto-generated if not provided)
+            config: Optional config dict with advanced settings
+            strategy: Bypass strategy ('auto', 'basic', 'undetected', etc.)
+            max_pages: Maximum pages to scrape
+            verbose: Enable verbose logging
+        """
+        self.base_url = base_url
+        self.max_pages = max_pages
+        self.strategy = strategy
+        self.verbose = verbose
+        self.config = config or self._create_default_config(base_url, name)
+        self.name = self.sanitize_name(self.config['name'])
+
+        # Setup logging
+        self._setup_logging()
+
         # Paths
         self.data_dir = f"output/{self.name}_data"
         self.skill_dir = f"output/{self.name}"
-        
+
         # State
         self.visited_urls = set()
-        # Support multiple starting URLs
-        start_urls = config.get('start_urls', [self.base_url])
+        start_urls = self.config.get('start_urls', [self.base_url])
         self.pending_urls = deque(start_urls)
         self.pages = []
-        
+        self.failed_urls = []
+
         # Create directories
         os.makedirs(f"{self.data_dir}/pages", exist_ok=True)
         os.makedirs(f"{self.skill_dir}/references", exist_ok=True)
         os.makedirs(f"{self.skill_dir}/scripts", exist_ok=True)
         os.makedirs(f"{self.skill_dir}/assets", exist_ok=True)
-    
-    def is_valid_url(self, url):
-        """Check if URL should be scraped"""
-        if not url.startswith(self.base_url):
-            return False
-        
-        # Include patterns
-        includes = self.config.get('url_patterns', {}).get('include', [])
-        if includes and not any(pattern in url for pattern in includes):
-            return False
-        
-        # Exclude patterns
-        excludes = self.config.get('url_patterns', {}).get('exclude', [])
-        if any(pattern in url for pattern in excludes):
-            return False
-        
-        return True
-    
-    def extract_content(self, soup, url):
-        """Extract content with improved code and pattern detection"""
-        page = {
-            'url': url,
-            'title': '',
-            'content': '',
-            'headings': [],
-            'code_samples': [],
-            'patterns': [],  # NEW: Extract common patterns
-            'links': []
+
+        # Initialize fetcher
+        self.fetcher = None
+        self._initialize_fetcher()
+
+        # Statistics
+        self.stats = defaultdict(int)
+
+    def _setup_logging(self):
+        """Setup logging configuration"""
+        level = logging.DEBUG if self.verbose else logging.INFO
+        logging.basicConfig(
+            level=level,
+            format='%(asctime)s - %(levelname)s - %(message)s',
+            datefmt='%H:%M:%S'
+        )
+        self.logger = logging.getLogger(__name__)
+
+    def _create_default_config(self, base_url, name=None):
+        """Create default configuration from URL"""
+        parsed = urlparse(base_url)
+
+        # Auto-generate name from domain
+        if not name:
+            name = parsed.netloc.replace('.', '_').replace('-', '_')
+            name = re.sub(r'[^a-zA-Z0-9_]', '', name)[:30]
+
+        # Smart selector detection based on common documentation patterns
+        selectors = {
+            'main_content': 'main, article, div[class*="content"], div[class*="doc"], div[role="main"], .documentation, .docs-content',
+            'title': 'h1, h2, title',
+            'code_blocks': 'pre code, pre, code[class*="hljs"], div[class*="code"], .highlight'
         }
-        
+
+        # Common URL patterns for documentation
+        url_patterns = {
+            'include': [],
+            'exclude': ['/login', '/signup', '/auth', '/admin', '/api/v', '/download']
+        }
+
+        # Auto-detect common doc patterns
+        if '/docs' in base_url or '/documentation' in base_url:
+            url_patterns['include'].append('/doc')
+        if '/api' in base_url:
+            url_patterns['include'].append('/api')
+        if '/guide' in base_url:
+            url_patterns['include'].append('/guide')
+
+        return {
+            'name': name,
+            'base_url': base_url,
+            'description': f"Documentation for {name}",
+            'selectors': selectors,
+            'url_patterns': url_patterns,
+            'rate_limit': 1.0,
+            'max_pages': self.max_pages
+        }
+
+    def sanitize_name(self, name):
+        """Sanitize the name to prevent path traversal attacks"""
+        # Only allow alphanumeric, underscore, and hyphen
+        sanitized = re.sub(r'[^a-zA-Z0-9_-]', '_', name)
+        sanitized = re.sub(r'__+', '_', sanitized)
+        return sanitized[:50]
+
+    def _initialize_fetcher(self):
+        """Initialize the appropriate fetcher based on strategy and availability"""
+        if self.strategy == 'basic':
+            self.logger.info("Using basic requests fetcher")
+            self.fetcher = self._fetch_basic
+        elif BYPASSER_AVAILABLE:
+            self.logger.info(f"Using CloudflareBypasser with strategy: {self.strategy}")
+            from cloudflare_bypasser import CloudflareBypasser
+            self.bypasser = CloudflareBypasser(strategy=self.strategy)
+            self.fetcher = self._fetch_with_bypasser
+        else:
+            self.logger.warning("CloudflareBypasser not available, falling back to basic fetcher")
+            self.fetcher = self._fetch_basic
+
+    def detect_protection(self, url=None):
+        """Detect what kind of protection the site has"""
+        test_url = url or self.base_url
+        self.logger.info(f"Detecting protection on {test_url}")
+
+        # Try basic request first
+        try:
+            response = requests.get(test_url, timeout=10, headers={
+                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36'
+            })
+
+            # Check for common protection indicators
+            indicators = {
+                'cloudflare': [
+                    'cf-ray', 'cloudflare', '__cf_bm', 'cf-browser-verification',
+                    'Checking your browser', 'Enable JavaScript and cookies'
+                ],
+                'ddos-guard': ['ddos-guard', 'DDoS-Guard'],
+                'captcha': ['captcha', 'recaptcha', 'hcaptcha'],
+                'javascript': ['<noscript>', 'enable javascript', 'requires javascript']
+            }
+
+            content_lower = response.text.lower()
+            headers_lower = str(response.headers).lower()
+
+            protections = []
+            for protection, patterns in indicators.items():
+                if any(pattern.lower() in content_lower or pattern.lower() in headers_lower
+                       for pattern in patterns):
+                    protections.append(protection)
+
+            if response.status_code == 403:
+                protections.append('403-forbidden')
+            elif response.status_code == 503:
+                protections.append('503-unavailable')
+
+            return {
+                'protected': len(protections) > 0,
+                'protections': protections,
+                'status_code': response.status_code,
+                'recommendation': self._get_strategy_recommendation(protections)
+            }
+
+        except Exception as e:
+            self.logger.error(f"Error detecting protection: {e}")
+            return {
+                'protected': True,
+                'protections': ['unknown'],
+                'status_code': 0,
+                'recommendation': 'undetected'
+            }
+
+    def _get_strategy_recommendation(self, protections):
+        """Get recommended strategy based on detected protections"""
+        if 'cloudflare' in protections:
+            return 'undetected'
+        elif 'captcha' in protections:
+            return 'flaresolverr'  # FlareSolverr handles some captchas
+        elif 'javascript' in protections:
+            return 'playwright'
+        elif '403-forbidden' in protections:
+            return 'undetected'
+        else:
+            return 'basic'
+
+    def _fetch_basic(self, url):
+        """Basic fetch using requests"""
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.5',
+            'Connection': 'keep-alive',
+            'Upgrade-Insecure-Requests': '1'
+        }
+
+        try:
+            response = requests.get(url, headers=headers, timeout=30)
+            if response.status_code == 200:
+                return {
+                    'success': True,
+                    'html': response.text,
+                    'status_code': response.status_code
+                }
+            else:
+                return {'success': False, 'status_code': response.status_code}
+        except Exception as e:
+            self.logger.error(f"Basic fetch error: {e}")
+            return {'success': False}
+
+    def _fetch_with_bypasser(self, url):
+        """Fetch using CloudflareBypasser"""
+        result = self.bypasser.fetch(url)
+        return result if result else {'success': False}
+
+    def extract_content(self, html, url):
+        """Extract content from HTML"""
+        soup = BeautifulSoup(html, 'html.parser')
         selectors = self.config.get('selectors', {})
-        
+
         # Extract title
-        title_elem = soup.select_one(selectors.get('title', 'title'))
-        if title_elem:
-            page['title'] = self.clean_text(title_elem.get_text())
-        
-        # Find main content
-        main_selector = selectors.get('main_content', 'div[role="main"]')
-        main = soup.select_one(main_selector)
-        
-        if not main:
-            print(f"⚠ No content: {url}")
-            return page
-        
-        # Extract headings with better structure
-        for h in main.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
-            text = self.clean_text(h.get_text())
-            if text:
-                page['headings'].append({
-                    'level': h.name,
-                    'text': text,
-                    'id': h.get('id', '')
-                })
-        
-        # Extract code with language detection
-        code_selector = selectors.get('code_blocks', 'pre code')
-        for code_elem in main.select(code_selector):
-            code = code_elem.get_text()
-            if len(code.strip()) > 10:
-                # Try to detect language
-                lang = self.detect_language(code_elem, code)
-                page['code_samples'].append({
-                    'code': code.strip(),
-                    'language': lang
-                })
-        
-        # Extract patterns (NEW: common code patterns)
-        page['patterns'] = self.extract_patterns(main, page['code_samples'])
-        
-        # Extract paragraphs
-        paragraphs = []
-        for p in main.find_all('p'):
-            text = self.clean_text(p.get_text())
-            if text and len(text) > 20:  # Skip very short paragraphs
-                paragraphs.append(text)
-        
-        page['content'] = '\n\n'.join(paragraphs)
-        
-        # Extract links
-        for link in main.find_all('a', href=True):
-            href = urljoin(url, link['href'])
-            if self.is_valid_url(href):
-                page['links'].append(href)
-        
-        return page
-    
-    def detect_language(self, elem, code):
-        """Detect programming language from code block"""
-        # Check class attribute
-        classes = elem.get('class', [])
-        for cls in classes:
-            if 'language-' in cls:
-                return cls.replace('language-', '')
-            if 'lang-' in cls:
-                return cls.replace('lang-', '')
-        
-        # Check parent pre element
-        parent = elem.parent
-        if parent and parent.name == 'pre':
-            classes = parent.get('class', [])
+        title_selector = selectors.get('title', 'h1, h2, title')
+        title_elem = soup.select_one(title_selector)
+        title = title_elem.get_text(strip=True) if title_elem else 'Untitled'
+
+        # Extract main content
+        main_selector = selectors.get('main_content')
+        main_content = None
+
+        for selector in main_selector.split(','):
+            main_content = soup.select_one(selector.strip())
+            if main_content:
+                break
+
+        if not main_content:
+            main_content = soup.body if soup.body else soup
+
+        content = ""
+        code_blocks = []
+        links = []
+
+        if main_content:
+            # Extract text content
+            content = main_content.get_text(separator='\n', strip=True)
+
+            # Extract code blocks
+            code_selector = selectors.get('code_blocks')
+            for code in main_content.select(code_selector):
+                code_text = code.get_text(strip=True)
+                if code_text and len(code_text) > 10:
+                    lang = self.detect_language(code)
+                    code_blocks.append({
+                        'code': code_text[:2000],
+                        'language': lang
+                    })
+
+            # Extract links
+            for link in main_content.select('a[href]'):
+                href = link.get('href')
+                if href:
+                    full_url = urljoin(url, href)
+                    if self.is_valid_url(full_url):
+                        links.append(full_url)
+
+        return {
+            'url': url,
+            'title': title,
+            'content': content[:10000],
+            'code_blocks': code_blocks[:20],
+            'links': list(set(links))[:100]
+        }
+
+    def detect_language(self, code_elem):
+        """Detect programming language from code element"""
+        # Check for class attributes
+        if hasattr(code_elem, 'get'):
+            classes = code_elem.get('class', [])
+            if isinstance(classes, str):
+                classes = [classes]
+
             for cls in classes:
                 if 'language-' in cls:
-                    return cls.replace('language-', '')
-        
+                    return cls.split('language-')[1].split()[0]
+                if 'lang-' in cls:
+                    return cls.split('lang-')[1].split()[0]
+
         # Heuristic detection
-        if 'import ' in code and 'from ' in code:
-            return 'python'
-        if 'const ' in code or 'let ' in code or '=>' in code:
-            return 'javascript'
-        if 'func ' in code and 'var ' in code:
-            return 'gdscript'
-        if 'def ' in code and ':' in code:
-            return 'python'
-        if '#include' in code or 'int main' in code:
-            return 'cpp'
-        
-        return 'unknown'
-    
-    def extract_patterns(self, main, code_samples):
-        """Extract common coding patterns (NEW FEATURE)"""
-        patterns = []
-        
-        # Look for "Example:" or "Pattern:" sections
-        for elem in main.find_all(['p', 'div']):
-            text = elem.get_text().lower()
-            if any(word in text for word in ['example:', 'pattern:', 'usage:', 'typical use']):
-                # Get the code that follows
-                next_code = elem.find_next(['pre', 'code'])
-                if next_code:
-                    patterns.append({
-                        'description': self.clean_text(elem.get_text()),
-                        'code': next_code.get_text().strip()
-                    })
-        
-        return patterns[:5]  # Limit to 5 most relevant patterns
-    
-    def clean_text(self, text):
-        """Clean text content"""
-        text = re.sub(r'\s+', ' ', text)
-        return text.strip()
-    
-    def save_page(self, page):
-        """Save page data"""
-        url_hash = hashlib.md5(page['url'].encode()).hexdigest()[:10]
-        safe_title = re.sub(r'[^\w\s-]', '', page['title'])[:50]
-        safe_title = re.sub(r'[-\s]+', '_', safe_title)
-        
-        filename = f"{safe_title}_{url_hash}.json"
-        filepath = os.path.join(self.data_dir, "pages", filename)
-        
-        with open(filepath, 'w', encoding='utf-8') as f:
-            json.dump(page, f, indent=2, ensure_ascii=False)
-    
+        code_text = code_elem.get_text() if hasattr(code_elem, 'get_text') else str(code_elem)
+
+        patterns = {
+            'python': ['def ', 'import ', 'from ', 'print(', 'self.'],
+            'javascript': ['const ', 'let ', 'var ', '=>', 'function(', 'console.log'],
+            'typescript': ['interface ', 'type ', ': string', ': number'],
+            'java': ['public class', 'private ', 'void ', 'System.out'],
+            'cpp': ['#include', 'int main', 'std::', 'cout <<'],
+            'go': ['package ', 'func ', 'import ('],
+            'rust': ['fn ', 'mut ', 'impl ', 'pub '],
+            'php': ['<?php', 'function ', '$', '->'],
+        }
+
+        for lang, keywords in patterns.items():
+            if any(keyword in code_text for keyword in keywords):
+                return lang
+
+        return 'text'
+
+    def is_valid_url(self, url):
+        """Check if URL should be scraped"""
+        parsed = urlparse(url)
+        base_parsed = urlparse(self.base_url)
+
+        # Must be same domain
+        if parsed.netloc != base_parsed.netloc:
+            return False
+
+        # Check patterns
+        url_patterns = self.config.get('url_patterns', {})
+        includes = url_patterns.get('include', [])
+        excludes = url_patterns.get('exclude', [])
+
+        # Check excludes first
+        if excludes and any(pattern in url for pattern in excludes):
+            return False
+
+        # If includes specified, must match one
+        if includes and not any(pattern in url for pattern in includes):
+            return False
+
+        return True
+
     def scrape_page(self, url):
         """Scrape a single page"""
         try:
-            print(f"  {url}")
-            
-            headers = {'User-Agent': 'Mozilla/5.0 (Documentation Scraper)'}
-            response = requests.get(url, headers=headers, timeout=30)
-            response.raise_for_status()
-            
-            soup = BeautifulSoup(response.content, 'html.parser')
-            page = self.extract_content(soup, url)
-            
+            self.logger.debug(f"Scraping: {url}")
+            self.stats['total_attempted'] += 1
+
+            # Fetch the page
+            result = self.fetcher(url)
+
+            if not result or not result.get('success'):
+                self.logger.warning(f"Failed to fetch: {url}")
+                self.stats['failed'] += 1
+                self.failed_urls.append(url)
+                return False
+
+            # Extract content
+            page = self.extract_content(result['html'], url)
+
+            if not page['content'] or len(page['content']) < 50:
+                self.logger.warning(f"No content found: {url}")
+                self.stats['no_content'] += 1
+            else:
+                self.logger.info(f"✓ {url} ({len(page['content'])} chars, {len(page['code_blocks'])} code blocks)")
+                self.stats['successful'] += 1
+
+            # Save page
             self.save_page(page)
             self.pages.append(page)
-            
+
             # Add new URLs
             for link in page['links']:
                 if link not in self.visited_urls and link not in self.pending_urls:
                     self.pending_urls.append(link)
-            
-            # Rate limiting
-            time.sleep(self.config.get('rate_limit', 0.5))
-            
+
+            return True
+
         except Exception as e:
-            print(f"  ✗ Error: {e}")
-    
+            self.logger.error(f"Error scraping {url}: {e}")
+            self.stats['failed'] += 1
+            self.failed_urls.append(url)
+            return False
+
+    def save_page(self, page):
+        """Save page data to JSON"""
+        url_hash = hashlib.md5(page['url'].encode()).hexdigest()[:8]
+        filename = f"{self.data_dir}/pages/{url_hash}.json"
+
+        with open(filename, 'w', encoding='utf-8') as f:
+            json.dump(page, f, indent=2, ensure_ascii=False)
+
     def scrape_all(self):
-        """Scrape all pages"""
+        """Main scraping loop"""
+        rate_limit = self.config.get('rate_limit', 1.0)
+
         print(f"\n{'='*60}")
-        print(f"SCRAPING: {self.name}")
-        print(f"{'='*60}")
-        print(f"Base URL: {self.base_url}")
-        print(f"Output: {self.data_dir}\n")
-        
-        max_pages = self.config.get('max_pages', 500)
-        
-        while self.pending_urls and len(self.visited_urls) < max_pages:
+        print(f"Starting scrape of {self.base_url}")
+        print(f"Strategy: {self.strategy}")
+        print(f"Max pages: {self.max_pages}")
+        print(f"{'='*60}\n")
+
+        while self.pending_urls and len(self.visited_urls) < self.max_pages:
             url = self.pending_urls.popleft()
-            
+
             if url in self.visited_urls:
                 continue
-            
+
             self.visited_urls.add(url)
-            self.scrape_page(url)
-            
-            if len(self.visited_urls) % 10 == 0:
-                print(f"  [{len(self.visited_urls)} pages]")
-        
-        print(f"\n✅ Scraped {len(self.visited_urls)} pages")
-        self.save_summary()
-    
-    def save_summary(self):
+            success = self.scrape_page(url)
+
+            # Rate limiting
+            time.sleep(rate_limit if success else rate_limit * 2)
+
+        # Cleanup
+        if hasattr(self, 'bypasser'):
+            self.bypasser.cleanup()
+
+        # Save summary
+        self._save_summary()
+
+        # Print statistics
+        print(f"\n{'='*60}")
+        print("Scraping Complete")
+        print(f"{'='*60}")
+        print(f"Total pages visited: {len(self.visited_urls)}")
+        print(f"Successful: {self.stats['successful']}")
+        print(f"Failed: {self.stats['failed']}")
+        print(f"No content: {self.stats['no_content']}")
+        print(f"{'='*60}\n")
+
+    def _save_summary(self):
         """Save scraping summary"""
         summary = {
             'name': self.name,
-            'total_pages': len(self.pages),
             'base_url': self.base_url,
-            'pages': [{'title': p['title'], 'url': p['url']} for p in self.pages]
+            'total_pages': len(self.visited_urls),
+            'successful': self.stats['successful'],
+            'failed': self.stats['failed'],
+            'strategy': self.strategy,
+            'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
         }
-        
-        with open(f"{self.data_dir}/summary.json", 'w', encoding='utf-8') as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
-    
-    def load_scraped_data(self):
+
+        with open(f"{self.data_dir}/summary.json", 'w') as f:
+            json.dump(summary, f, indent=2)
+
+    def load_data(self):
         """Load previously scraped data"""
-        pages = []
-        pages_dir = Path(self.data_dir) / "pages"
-        
-        if not pages_dir.exists():
-            return []
-        
-        for json_file in pages_dir.glob("*.json"):
-            try:
-                with open(json_file, 'r', encoding='utf-8') as f:
-                    pages.append(json.load(f))
-            except Exception as e:
-                print(f"⚠ Error loading {json_file}: {e}")
-        
-        return pages
-    
-    def smart_categorize(self, pages):
-        """Improved categorization with better pattern matching"""
-        category_defs = self.config.get('categories', {})
-        
-        # Default smart categories if none provided
-        if not category_defs:
-            category_defs = self.infer_categories(pages)
-        
-        categories = {cat: [] for cat in category_defs.keys()}
-        categories['other'] = []
-        
-        for page in pages:
-            url = page['url'].lower()
-            title = page['title'].lower()
-            content = page.get('content', '').lower()[:500]  # Check first 500 chars
-            
-            categorized = False
-            
-            # Match against keywords
-            for cat, keywords in category_defs.items():
-                score = 0
-                for keyword in keywords:
-                    keyword = keyword.lower()
-                    if keyword in url:
-                        score += 3
-                    if keyword in title:
-                        score += 2
-                    if keyword in content:
-                        score += 1
-                
-                if score >= 2:  # Threshold for categorization
-                    categories[cat].append(page)
-                    categorized = True
-                    break
-            
-            if not categorized:
-                categories['other'].append(page)
-        
-        # Remove empty categories
-        categories = {k: v for k, v in categories.items() if v}
-        
-        return categories
-    
-    def infer_categories(self, pages):
-        """Infer categories from URL patterns (IMPROVED)"""
-        url_segments = defaultdict(int)
-        
-        for page in pages:
-            path = urlparse(page['url']).path
-            segments = [s for s in path.split('/') if s and s not in ['en', 'stable', 'latest', 'docs']]
-            
-            for seg in segments:
-                url_segments[seg] += 1
-        
-        # Top segments become categories
-        top_segments = sorted(url_segments.items(), key=lambda x: x[1], reverse=True)[:8]
-        
-        categories = {}
-        for seg, count in top_segments:
-            if count >= 3:  # At least 3 pages
-                categories[seg] = [seg]
-        
-        # Add common defaults
-        if 'tutorial' not in categories and any('tutorial' in url for url in [p['url'] for p in pages]):
-            categories['tutorials'] = ['tutorial', 'guide', 'getting-started']
-        
-        if 'api' not in categories and any('api' in url or 'reference' in url for url in [p['url'] for p in pages]):
-            categories['api'] = ['api', 'reference', 'class']
-        
-        return categories
-    
-    def generate_quick_reference(self, pages):
-        """Generate quick reference from common patterns (NEW FEATURE)"""
-        quick_ref = []
-        
-        # Collect all patterns
-        all_patterns = []
-        for page in pages:
-            all_patterns.extend(page.get('patterns', []))
-        
-        # Get most common code patterns
-        seen_codes = set()
-        for pattern in all_patterns:
-            code = pattern['code']
-            if code not in seen_codes and len(code) < 300:
-                quick_ref.append(pattern)
-                seen_codes.add(code)
-                if len(quick_ref) >= 15:
-                    break
-        
-        return quick_ref
-    
-    def create_reference_file(self, category, pages):
-        """Create enhanced reference file"""
-        if not pages:
-            return
-        
-        lines = []
-        lines.append(f"# {self.name.title()} - {category.replace('_', ' ').title()}\n")
-        lines.append(f"**Pages:** {len(pages)}\n")
-        lines.append("---\n")
-        
-        for page in pages:
-            lines.append(f"## {page['title']}\n")
-            lines.append(f"**URL:** {page['url']}\n")
-            
-            # Table of contents from headings
-            if page.get('headings'):
-                lines.append("**Contents:**")
-                for h in page['headings'][:10]:
-                    level = int(h['level'][1]) if len(h['level']) > 1 else 1
-                    indent = "  " * max(0, level - 2)
-                    lines.append(f"{indent}- {h['text']}")
-                lines.append("")
-            
-            # Content
-            if page.get('content'):
-                content = page['content'][:2500]
-                if len(page['content']) > 2500:
-                    content += "\n\n*[Content truncated]*"
-                lines.append(content)
-                lines.append("")
-            
-            # Code examples with language
-            if page.get('code_samples'):
-                lines.append("**Examples:**\n")
-                for i, sample in enumerate(page['code_samples'][:4], 1):
-                    lang = sample.get('language', 'unknown')
-                    code = sample.get('code', sample if isinstance(sample, str) else '')
-                    lines.append(f"Example {i} ({lang}):")
-                    lines.append(f"```{lang}")
-                    lines.append(code[:600])
-                    if len(code) > 600:
-                        lines.append("...")
-                    lines.append("```\n")
-            
-            lines.append("---\n")
-        
-        filepath = os.path.join(self.skill_dir, "references", f"{category}.md")
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(lines))
-        
-        print(f"  ✓ {category}.md ({len(pages)} pages)")
-    
-    def create_enhanced_skill_md(self, categories, quick_ref):
-        """Create SKILL.md with actual examples (IMPROVED)"""
-        description = self.config.get('description', f'Comprehensive assistance with {self.name}')
-        
-        # Extract actual code examples from docs
-        example_codes = []
-        for pages in categories.values():
-            for page in pages[:3]:  # First 3 pages per category
-                for sample in page.get('code_samples', [])[:2]:  # First 2 samples per page
-                    code = sample.get('code', sample if isinstance(sample, str) else '')
-                    lang = sample.get('language', 'unknown')
-                    if len(code) < 200 and lang != 'unknown':
-                        example_codes.append((lang, code))
-                    if len(example_codes) >= 10:
-                        break
-                if len(example_codes) >= 10:
-                    break
-            if len(example_codes) >= 10:
-                break
-        
-        content = f"""---
-name: {self.name}
-description: {description}
----
+        self.pages = []
+        pages_dir = f"{self.data_dir}/pages"
 
-# {self.name.title()} Skill
+        if not os.path.exists(pages_dir):
+            return False
 
-Comprehensive assistance with {self.name} development, generated from official documentation.
+        for filename in os.listdir(pages_dir):
+            if filename.endswith('.json'):
+                with open(f"{pages_dir}/{filename}", 'r', encoding='utf-8') as f:
+                    self.pages.append(json.load(f))
 
-## When to Use This Skill
+        return len(self.pages) > 0
 
-This skill should be triggered when:
-- Working with {self.name}
-- Asking about {self.name} features or APIs
-- Implementing {self.name} solutions
-- Debugging {self.name} code
-- Learning {self.name} best practices
-
-## Quick Reference
-
-### Common Patterns
-
-"""
-        
-        # Add actual quick reference patterns
-        if quick_ref:
-            for i, pattern in enumerate(quick_ref[:8], 1):
-                content += f"**Pattern {i}:** {pattern.get('description', 'Example pattern')}\n\n"
-                content += "```\n"
-                content += pattern.get('code', '')[:300]
-                content += "\n```\n\n"
-        else:
-            content += "*Quick reference patterns will be added as you use the skill.*\n\n"
-        
-        # Add example codes from docs
-        if example_codes:
-            content += "### Example Code Patterns\n\n"
-            for i, (lang, code) in enumerate(example_codes[:5], 1):
-                content += f"**Example {i}** ({lang}):\n```{lang}\n{code}\n```\n\n"
-        
-        content += f"""## Reference Files
-
-This skill includes comprehensive documentation in `references/`:
-
-"""
-        
-        for cat in sorted(categories.keys()):
-            content += f"- **{cat}.md** - {cat.replace('_', ' ').title()} documentation\n"
-        
-        content += """
-Use `view` to read specific reference files when detailed information is needed.
-
-## Working with This Skill
-
-### For Beginners
-Start with the getting_started or tutorials reference files for foundational concepts.
-
-### For Specific Features
-Use the appropriate category reference file (api, guides, etc.) for detailed information.
-
-### For Code Examples
-The quick reference section above contains common patterns extracted from the official docs.
-
-## Resources
-
-### references/
-Organized documentation extracted from official sources. These files contain:
-- Detailed explanations
-- Code examples with language annotations
-- Links to original documentation
-- Table of contents for quick navigation
-
-### scripts/
-Add helper scripts here for common automation tasks.
-
-### assets/
-Add templates, boilerplate, or example projects here.
-
-## Notes
-
-- This skill was automatically generated from official documentation
-- Reference files preserve the structure and examples from source docs
-- Code examples include language detection for better syntax highlighting
-- Quick reference patterns are extracted from common usage examples in the docs
-
-## Updating
-
-To refresh this skill with updated documentation:
-1. Re-run the scraper with the same configuration
-2. The skill will be rebuilt with the latest information
-"""
-        
-        filepath = os.path.join(self.skill_dir, "SKILL.md")
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(content)
-        
-        print(f"  ✓ SKILL.md (enhanced with {len(example_codes)} examples)")
-    
-    def create_index(self, categories):
-        """Create navigation index"""
-        lines = []
-        lines.append(f"# {self.name.title()} Documentation Index\n")
-        lines.append("## Categories\n")
-        
-        for cat, pages in sorted(categories.items()):
-            lines.append(f"### {cat.replace('_', ' ').title()}")
-            lines.append(f"**File:** `{cat}.md`")
-            lines.append(f"**Pages:** {len(pages)}\n")
-        
-        filepath = os.path.join(self.skill_dir, "references", "index.md")
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(lines))
-        
-        print("  ✓ index.md")
-    
     def build_skill(self):
         """Build the skill from scraped data"""
-        print(f"\n{'='*60}")
-        print(f"BUILDING SKILL: {self.name}")
-        print(f"{'='*60}\n")
-        
-        # Load data
-        print("Loading scraped data...")
-        pages = self.load_scraped_data()
-        
-        if not pages:
-            print("✗ No scraped data found!")
+        if not self.load_data():
+            print("No scraped data found!")
             return False
-        
-        print(f"  ✓ Loaded {len(pages)} pages\n")
-        
-        # Categorize
-        print("Categorizing pages...")
-        categories = self.smart_categorize(pages)
-        print(f"  ✓ Created {len(categories)} categories\n")
-        
-        # Generate quick reference
-        print("Generating quick reference...")
-        quick_ref = self.generate_quick_reference(pages)
-        print(f"  ✓ Extracted {len(quick_ref)} patterns\n")
-        
+
+        print(f"\nBuilding skill from {len(self.pages)} pages...")
+
+        # Auto-categorize pages
+        categories = self.categorize_pages()
+        print(f"Created {len(categories)} categories")
+
         # Create reference files
-        print("Creating reference files...")
-        for cat, cat_pages in categories.items():
-            self.create_reference_file(cat, cat_pages)
-        
+        for category, pages in categories.items():
+            self.create_reference_file(category, pages)
+
         # Create index
         self.create_index(categories)
-        print()
-        
-        # Create enhanced SKILL.md
-        print("Creating SKILL.md...")
-        self.create_enhanced_skill_md(categories, quick_ref)
-        
+
+        # Create SKILL.md
+        self.create_skill_md(categories)
+
         print(f"\n✅ Skill built: {self.skill_dir}/")
         return True
 
+    def categorize_pages(self):
+        """Auto-categorize pages based on URL structure and content"""
+        categories = defaultdict(list)
 
-def load_config(config_path):
-    """Load configuration from file"""
-    with open(config_path, 'r') as f:
-        return json.load(f)
+        # Extract categories from URL paths
+        for page in self.pages:
+            url_parts = urlparse(page['url']).path.strip('/').split('/')
 
+            # Use first meaningful path segment as category
+            category = 'general'
+            for part in url_parts:
+                if part and part not in ['docs', 'documentation', 'v1', 'v2', 'latest']:
+                    category = part.replace('-', '_')
+                    break
 
-def interactive_config():
-    """Interactive configuration"""
-    print("\n" + "="*60)
-    print("Documentation to Skill Converter")
-    print("="*60 + "\n")
-    
-    config = {}
-    
-    # Basic info
-    config['name'] = input("Skill name (e.g., 'react', 'godot'): ").strip()
-    config['description'] = input("Skill description: ").strip()
-    config['base_url'] = input("Base URL (e.g., https://docs.example.com/): ").strip()
-    
-    if not config['base_url'].endswith('/'):
-        config['base_url'] += '/'
-    
-    # Selectors
-    print("\nCSS Selectors (press Enter for defaults):")
-    selectors = {}
-    selectors['main_content'] = input("  Main content [div[role='main']]: ").strip() or "div[role='main']"
-    selectors['title'] = input("  Title [title]: ").strip() or "title"
-    selectors['code_blocks'] = input("  Code blocks [pre code]: ").strip() or "pre code"
-    config['selectors'] = selectors
-    
-    # URL patterns
-    print("\nURL Patterns (comma-separated, optional):")
-    include = input("  Include: ").strip()
-    exclude = input("  Exclude: ").strip()
-    config['url_patterns'] = {
-        'include': [p.strip() for p in include.split(',') if p.strip()],
-        'exclude': [p.strip() for p in exclude.split(',') if p.strip()]
-    }
-    
-    # Settings
-    rate = input("\nRate limit (seconds) [0.5]: ").strip()
-    config['rate_limit'] = float(rate) if rate else 0.5
-    
-    max_p = input("Max pages [500]: ").strip()
-    config['max_pages'] = int(max_p) if max_p else 500
-    
-    return config
+            categories[category].append(page)
 
+        # Remove empty categories
+        return {k: v for k, v in categories.items() if v}
 
-def check_existing_data(name):
-    """Check if scraped data already exists"""
-    data_dir = f"output/{name}_data"
-    if os.path.exists(data_dir) and os.path.exists(f"{data_dir}/summary.json"):
-        with open(f"{data_dir}/summary.json", 'r') as f:
-            summary = json.load(f)
-        return True, summary.get('total_pages', 0)
-    return False, 0
+    def create_reference_file(self, category, pages):
+        """Create a reference file for a category"""
+        filename = f"{self.skill_dir}/references/{category}.md"
+
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write(f"# {category.replace('_', ' ').title()}\n\n")
+
+            for page in pages[:50]:
+                f.write(f"## {page['title']}\n\n")
+                f.write(f"Source: {page['url']}\n\n")
+
+                if page['content']:
+                    content = page['content'][:1000]
+                    f.write(f"{content}...\n\n")
+
+                if page['code_blocks']:
+                    f.write("### Code Examples\n\n")
+                    for block in page['code_blocks'][:3]:
+                        lang = block.get('language', 'text')
+                        f.write(f"```{lang}\n")
+                        f.write(block['code'][:500])
+                        f.write("\n```\n\n")
+
+                f.write("---\n\n")
+
+        print(f"  Created {category}.md ({len(pages)} pages)")
+
+    def create_index(self, categories):
+        """Create index file"""
+        filename = f"{self.skill_dir}/references/index.md"
+
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write("# Reference Index\n\n")
+            f.write("## Categories\n\n")
+
+            for category in sorted(categories.keys()):
+                count = len(categories[category])
+                f.write(f"- [{category.replace('_', ' ').title()}]({category}.md) ({count} pages)\n")
+
+        print(f"  Created index.md")
+
+    def create_skill_md(self, categories):
+        """Create the main SKILL.md file"""
+        filename = f"{self.skill_dir}/SKILL.md"
+        description = self.config.get('description', f"Documentation for {self.name}")
+
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write(f"# {self.name.replace('_', ' ').title()} Documentation Skill\n\n")
+            f.write(f"**Description**: {description}\n\n")
+            f.write(f"**Source**: {self.base_url}\n\n")
+            f.write("## When to Use This Skill\n\n")
+            f.write(f"Use this skill when working with {self.name} or when you need:\n")
+
+            for category in categories.keys():
+                f.write(f"- {category.replace('_', ' ').title()} guidance\n")
+
+            f.write("\n## Available References\n\n")
+            for category in sorted(categories.keys()):
+                count = len(categories[category])
+                f.write(f"- `references/{category}.md`: {count} pages\n")
+
+            # Add examples
+            all_code_blocks = []
+            for pages in categories.values():
+                for page in pages:
+                    all_code_blocks.extend(page.get('code_blocks', []))
+
+            if all_code_blocks:
+                f.write("\n## Quick Examples\n\n")
+                seen_codes = set()
+                examples_added = 0
+
+                for block in all_code_blocks:
+                    code_snippet = block['code'][:200]
+                    if code_snippet not in seen_codes and examples_added < 5:
+                        seen_codes.add(code_snippet)
+                        lang = block.get('language', 'text')
+                        f.write(f"```{lang}\n")
+                        f.write(block['code'][:500])
+                        f.write("\n```\n\n")
+                        examples_added += 1
+
+        print(f"  Created SKILL.md")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Convert documentation websites to Claude skills',
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        description='Unified Documentation Scraper with Automatic Protection Bypass',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Simple usage - just URL and name
+  %(prog)s --url https://docs.example.com --name example
+
+  # Auto-detect protection and scrape
+  %(prog)s --url https://platform.openai.com/docs/ --name openai
+
+  # Use existing config
+  %(prog)s --config configs/openai.json
+
+  # Test protection detection
+  %(prog)s --url https://docs.example.com --test
+
+  # Force specific strategy
+  %(prog)s --url https://docs.example.com --name example --strategy undetected
+
+  # Quick scrape (5 pages)
+  %(prog)s --url https://docs.example.com --name example --quick
+        """
     )
-    
-    parser.add_argument('--interactive', '-i', action='store_true',
-                       help='Interactive configuration mode')
-    parser.add_argument('--config', '-c', type=str,
-                       help='Load configuration from file (e.g., configs/godot.json)')
-    parser.add_argument('--name', type=str,
-                       help='Skill name')
-    parser.add_argument('--url', type=str,
-                       help='Base documentation URL')
-    parser.add_argument('--description', '-d', type=str,
-                       help='Skill description')
+
+    # Main arguments
+    parser.add_argument('--url', help='Base URL of the documentation')
+    parser.add_argument('--name', help='Name for the skill (auto-generated if not provided)')
+    parser.add_argument('--config', help='Path to config JSON file')
+
+    # Options
+    parser.add_argument('--strategy', default='auto',
+                       choices=['auto', 'basic', 'undetected', 'seleniumbase',
+                               'playwright', 'cloudscraper', 'flaresolverr'],
+                       help='Bypass strategy (default: auto)')
+    parser.add_argument('--max-pages', type=int, default=20,
+                       help='Maximum pages to scrape (default: 20)')
+    parser.add_argument('--quick', action='store_true',
+                       help='Quick mode - scrape only 5 pages')
+    parser.add_argument('--test', action='store_true',
+                       help='Test protection detection only')
     parser.add_argument('--skip-scrape', action='store_true',
-                       help='Skip scraping, use existing data')
-    parser.add_argument('--enhance', action='store_true',
-                       help='Enhance SKILL.md using Claude API after building (requires API key)')
-    parser.add_argument('--enhance-local', action='store_true',
-                       help='Enhance SKILL.md using Claude Code in new terminal (no API key needed)')
-    parser.add_argument('--api-key', type=str,
-                       help='Anthropic API key for --enhance (or set ANTHROPIC_API_KEY)')
+                       help='Skip scraping, build skill from existing data')
+    parser.add_argument('--verbose', action='store_true',
+                       help='Enable verbose logging')
 
     args = parser.parse_args()
-    
-    # Get configuration
+
+    # Validate arguments
+    if not args.config and not args.url:
+        parser.error("Either --url or --config is required")
+
+    # Handle config file
+    config = None
     if args.config:
-        config = load_config(args.config)
-    elif args.interactive or not (args.name and args.url):
-        config = interactive_config()
+        with open(args.config, 'r') as f:
+            config = json.load(f)
+        base_url = config['base_url']
+        name = config['name']
     else:
-        config = {
-            'name': args.name,
-            'description': args.description or f'Comprehensive assistance with {args.name}',
-            'base_url': args.url,
-            'selectors': {
-                'main_content': "div[role='main']",
-                'title': 'title',
-                'code_blocks': 'pre code'
-            },
-            'url_patterns': {'include': [], 'exclude': []},
-            'rate_limit': 0.5,
-            'max_pages': 500
-        }
-    
+        base_url = args.url
+        name = args.name
+
+    # Quick mode
+    if args.quick:
+        args.max_pages = 5
+
+    # Test mode
+    if args.test:
+        scraper = UnifiedDocScraper(base_url, name, config, verbose=args.verbose)
+        result = scraper.detect_protection()
+
+        print(f"\n{'='*60}")
+        print("Protection Detection Results")
+        print(f"{'='*60}")
+        print(f"URL: {base_url}")
+        print(f"Protected: {result['protected']}")
+        print(f"Protections: {', '.join(result['protections']) if result['protections'] else 'None'}")
+        print(f"Status Code: {result['status_code']}")
+        print(f"Recommended Strategy: {result['recommendation']}")
+        print(f"{'='*60}\n")
+        return
+
+    # Create scraper
+    scraper = UnifiedDocScraper(
+        base_url=base_url,
+        name=name,
+        config=config,
+        strategy=args.strategy,
+        max_pages=args.max_pages,
+        verbose=args.verbose
+    )
+
     # Check for existing data
-    exists, page_count = check_existing_data(config['name'])
-    
-    if exists and not args.skip_scrape:
-        print(f"\n✓ Found existing data: {page_count} pages")
-        response = input("Use existing data? (y/n): ").strip().lower()
-        if response == 'y':
-            args.skip_scrape = True
-    
-    # Create converter
-    converter = DocToSkillConverter(config)
-    
-    # Scrape or skip
     if not args.skip_scrape:
-        try:
-            converter.scrape_all()
-        except KeyboardInterrupt:
-            print("\n\nScraping interrupted.")
-            response = input("Continue with skill building? (y/n): ").strip().lower()
-            if response != 'y':
-                return
-    else:
-        print(f"\n⏭️  Skipping scrape, using existing data")
-    
+        data_exists = os.path.exists(f"output/{scraper.name}_data/summary.json")
+
+        if data_exists:
+            with open(f"output/{scraper.name}_data/summary.json", 'r') as f:
+                summary = json.load(f)
+            print(f"\n✓ Found existing data: {summary.get('successful', 0)} pages")
+            response = input("Use existing data? (y/n): ").strip().lower()
+
+            if response == 'y':
+                args.skip_scrape = True
+
+    # Scrape if needed
+    if not args.skip_scrape:
+        # Auto-detect protection if using auto strategy
+        if args.strategy == 'auto':
+            detection = scraper.detect_protection()
+            if detection['protected']:
+                print(f"\n⚠️  Protection detected: {', '.join(detection['protections'])}")
+                print(f"Using strategy: {detection['recommendation']}")
+                scraper.strategy = detection['recommendation']
+                scraper._initialize_fetcher()
+
+        scraper.scrape_all()
+
     # Build skill
-    success = converter.build_skill()
+    if scraper.build_skill():
+        print(f"\n📦 To package your skill:")
+        print(f"   python3 package_skill.py output/{scraper.name}/\n")
 
-    if not success:
-        sys.exit(1)
-
-    # Optional enhancement with Claude API
-    if args.enhance:
-        print(f"\n{'='*60}")
-        print(f"ENHANCING SKILL.MD WITH CLAUDE API")
-        print(f"{'='*60}\n")
-
-        try:
-            import subprocess
-            enhance_cmd = ['python3', 'enhance_skill.py', f'output/{config["name"]}/']
-            if args.api_key:
-                enhance_cmd.extend(['--api-key', args.api_key])
-
-            result = subprocess.run(enhance_cmd, check=True)
-            if result.returncode == 0:
-                print("\n✅ Enhancement complete!")
-        except subprocess.CalledProcessError:
-            print("\n⚠ Enhancement failed, but skill was still built")
-        except FileNotFoundError:
-            print("\n⚠ enhance_skill.py not found. Run manually:")
-            print(f"  python3 enhance_skill.py output/{config['name']}/")
-
-    # Optional enhancement with Claude Code (local, no API key)
-    if args.enhance_local:
-        print(f"\n{'='*60}")
-        print(f"ENHANCING SKILL.MD WITH CLAUDE CODE (LOCAL)")
-        print(f"{'='*60}\n")
-
-        try:
-            import subprocess
-            enhance_cmd = ['python3', 'enhance_skill_local.py', f'output/{config["name"]}/']
-            subprocess.run(enhance_cmd, check=True)
-        except subprocess.CalledProcessError:
-            print("\n⚠ Enhancement failed, but skill was still built")
-        except FileNotFoundError:
-            print("\n⚠ enhance_skill_local.py not found. Run manually:")
-            print(f"  python3 enhance_skill_local.py output/{config['name']}/")
-
-    print(f"\n📦 Package your skill:")
-    print(f"  python3 /mnt/skills/examples/skill-creator/scripts/package_skill.py output/{config['name']}/")
-
-    if not args.enhance and not args.enhance_local:
-        print(f"\n💡 Optional: Enhance SKILL.md with Claude:")
-        print(f"  API-based:  python3 enhance_skill.py output/{config['name']}/")
-        print(f"              or re-run with: --enhance")
-        print(f"  Local (no API key): python3 enhance_skill_local.py output/{config['name']}/")
-        print(f"                      or re-run with: --enhance-local")
+        print(f"💡 To enhance with AI:")
+        print(f"   python3 enhance_skill_local.py output/{scraper.name}/\n")
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

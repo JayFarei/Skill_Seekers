@@ -1,0 +1,50 @@
+{
+  "name": "openai",
+  "description": "OpenAI Platform API documentation. Use for GPT models, embeddings, assistants, fine-tuning, vision, audio (Whisper/TTS), DALL-E image generation, moderation, and all OpenAI API-related development tasks.",
+  "base_url": "https://platform.openai.com/docs/",
+  "start_urls": [
+    "https://platform.openai.com/docs/concepts",
+    "https://platform.openai.com/docs/guides",
+    "https://platform.openai.com/docs/api-reference"
+  ],
+  "selectors": {
+    "main_content": "main, article, div[class*='content'], div[class*='doc']",
+    "title": "h1, h2",
+    "code_blocks": "pre code, pre, code[class*='hljs']"
+  },
+  "js_wait_selector": "main, article, div[class*='content']",
+  "js_wait_time": 10,
+  "js_extra_wait": 3,
+  "url_patterns": {
+    "include": [
+      "/docs/",
+      "/api-reference"
+    ],
+    "exclude": [
+      "/login",
+      "/signup",
+      "/playground",
+      "/account",
+      "/billing",
+      "/blog",
+      "/research",
+      "/examples"
+    ]
+  },
+  "categories": {
+    "getting_started": ["quickstart", "introduction", "getting-started", "overview"],
+    "models": ["models", "gpt", "gpt-4", "gpt-3", "davinci", "turbo", "embeddings"],
+    "api_reference": ["api-reference", "endpoints", "authentication", "rate-limits"],
+    "assistants": ["assistants", "threads", "messages", "runs"],
+    "fine_tuning": ["fine-tuning", "training", "datasets", "hyperparameters"],
+    "embeddings": ["embeddings", "similarity", "search", "vectors"],
+    "vision": ["vision", "images", "gpt-4-vision", "image-inputs"],
+    "audio": ["audio", "whisper", "transcription", "tts", "text-to-speech", "speech"],
+    "images": ["dall-e", "images", "generation", "edits", "variations"],
+    "moderation": ["moderation", "safety", "content-filtering"],
+    "tools": ["functions", "function-calling", "tools", "plugins"],
+    "advanced": ["streaming", "batch", "parallel", "optimization", "best-practices"]
+  },
+  "rate_limit": 1.0,
+  "max_pages": 20
+}
