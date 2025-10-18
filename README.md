@@ -26,6 +26,7 @@ Skill Seeker is an automated tool that transforms any documentation website into
 ## Key Features
 
 ✅ **Universal Scraper** - Works with ANY documentation website
+✅ **Automatic Anti-Bot Bypass** - Handles Cloudflare, JavaScript rendering, and more
 ✅ **AI-Powered Enhancement** - Transforms basic templates into comprehensive guides
 ✅ **8 Ready-to-Use Presets** - Godot, React, Vue, Django, FastAPI, and more
 ✅ **Smart Categorization** - Automatically organizes content by topic
@@ -36,16 +37,16 @@ Skill Seeker is an automated tool that transforms any documentation website into
 ## Quick Example
 
 ```bash
-# Install dependencies (2 pip packages)
-pip3 install requests beautifulsoup4
+# NEW: Just provide URL and name - handles anti-bot protection automatically!
+python3 doc_scraper.py --url https://platform.openai.com/docs/ --name openai
 
-# Generate a React skill in one command
-python3 doc_scraper.py --config configs/react.json --enhance-local
+# Or use existing presets
+python3 doc_scraper.py --config configs/react.json
 
-# Upload output/react.zip to Claude - Done!
+# Upload the generated .zip to Claude - Done!
 ```
 
-**Time:** ~25 minutes | **Quality:** Production-ready | **Cost:** Free
+**Time:** ~5-25 minutes | **Quality:** Production-ready | **Cost:** Free | **Protection Bypass:** Automatic
 
 ## How It Works
 
@@ -67,19 +68,76 @@ graph LR
 3. **Enhance**: AI analyzes docs and creates comprehensive SKILL.md with examples
 4. **Package**: Bundles everything into a Claude-ready `.zip` file
 
+## 📦 Installation
+
+### Basic Installation (Required)
+```bash
+pip3 install requests beautifulsoup4
+```
+
+### Full Installation with Anti-Bot Bypass (Recommended)
+```bash
+# Install all dependencies including anti-bot bypass tools
+pip3 install -r requirements.txt
+
+# Or install individually:
+pip3 install undetected-chromedriver  # For Cloudflare bypass
+pip3 install seleniumbase             # Alternative browser automation
+pip3 install cloudscraper            # Lightweight protection bypass
+pip3 install playwright              # Advanced browser automation
+```
+
+## 🔒 Automatic Anti-Bot Protection Bypass
+
+**NEW!** The scraper now automatically detects and bypasses protection mechanisms:
+
+### How It Works
+1. **Detection**: Tests the target site for Cloudflare, JavaScript requirements, CAPTCHAs
+2. **Strategy Selection**: Automatically chooses the best bypass method
+3. **Bypass**: Uses undetected-chromedriver, Playwright, or other strategies as needed
+
+### Supported Protections
+- ✅ **Cloudflare** - Including challenges and under-attack mode
+- ✅ **JavaScript-Rendered Sites** - React, Vue, Angular docs
+- ✅ **Bot Detection** - Headers, user-agent checks
+- ✅ **Rate Limiting** - Smart delays and retries
+
+### Test Any Site
+```bash
+# Test protection detection before scraping
+python3 doc_scraper.py --url https://platform.openai.com/docs/ --test
+
+# Output:
+# Protected: True
+# Protections: cloudflare, javascript
+# Recommended Strategy: undetected
+```
+
 ## 🚀 Quick Start
 
-### Easiest: Use a Preset
+### Simplest: Just URL and Name (NEW!)
 
 ```bash
-# Install dependencies (macOS)
+# The scraper handles everything automatically - including anti-bot protection!
+python3 doc_scraper.py --url https://platform.openai.com/docs/ --name openai
+
+# Quick test with 5 pages only
+python3 doc_scraper.py --url https://docs.example.com --name example --quick
+
+# Test protection detection first
+python3 doc_scraper.py --url https://docs.example.com --test
+```
+
+### Use a Preset
+
+```bash
+# Install basic dependencies
 pip3 install requests beautifulsoup4
 
-# Use Godot preset
-python3 doc_scraper.py --config configs/godot.json
-
-# Use React preset
+# Use existing presets (includes OpenAI!)
+python3 doc_scraper.py --config configs/openai.json
 python3 doc_scraper.py --config configs/react.json
+python3 doc_scraper.py --config configs/godot.json
 
 # See all presets
 ls configs/
@@ -91,30 +149,26 @@ ls configs/
 python3 doc_scraper.py --interactive
 ```
 
-### Quick Mode
-
-```bash
-python3 doc_scraper.py \
-  --name react \
-  --url https://react.dev/ \
-  --description "React framework for UIs"
-```
-
-## 📁 Simple Structure
+## 📁 Project Structure
 
 ```
-doc-to-skill/
-├── doc_scraper.py          # Main scraping tool
-├── enhance_skill.py        # Optional: AI-powered SKILL.md enhancement
+skill-seekers/
+├── doc_scraper.py          # Main unified scraping tool with auto-detection
+├── cloudflare_bypasser.py  # Anti-bot bypass strategies
+├── enhance_skill.py        # API-based AI enhancement (optional)
+├── enhance_skill_local.py  # Local AI enhancement (optional)
+├── package_skill.py        # Create .zip packages
 ├── configs/                # Preset configurations
+│   ├── openai.json        # OpenAI (Cloudflare protected)
 │   ├── godot.json         # Godot Engine
 │   ├── react.json         # React
 │   ├── vue.json           # Vue.js
 │   ├── django.json        # Django
 │   └── fastapi.json       # FastAPI
-└── output/                 # All output (auto-created)
-    ├── godot_data/        # Scraped data
-    └── godot/             # Built skill
+├── output/                 # Generated output (auto-created)
+│   ├── {name}_data/       # Cached scraped data
+│   └── {name}/            # Built skill
+└── archive/                # Previous implementations (reference)
 ```
 
 ## ✨ Features
@@ -210,67 +264,83 @@ python3 enhance_skill_local.py output/react/
 
 ## 🎯 Complete Workflows
 
-### First Time (With Scraping + Enhancement)
+### Simplest: Automatic Everything (NEW!)
 
 ```bash
-# 1. Scrape + Build + AI Enhancement (LOCAL, no API key)
-python3 doc_scraper.py --config configs/godot.json --enhance-local
+# Scraper automatically detects and bypasses protection
+python3 doc_scraper.py --url https://platform.openai.com/docs/ --name openai
 
-# 2. Wait for new terminal to close (enhancement completes)
-# Check the enhanced SKILL.md:
-cat output/godot/SKILL.md
+# Package the result
+python3 package_skill.py output/openai/
 
-# 3. Package
-python3 package_skill.py output/godot/
-
-# 4. Done! You have godot.zip with excellent SKILL.md
+# Done! Upload the .zip to Claude
 ```
 
-**Time:** 20-40 minutes (scraping) + 60 seconds (enhancement) = ~21-41 minutes
+**Time:** 10-30 minutes (depending on site size and protection level)
+
+### With AI Enhancement
+
+```bash
+# 1. Scrape with automatic protection bypass
+python3 doc_scraper.py --url https://docs.example.com --name example
+
+# 2. Enhance with AI (LOCAL, no API key)
+python3 enhance_skill_local.py output/example/
+
+# 3. Package
+python3 package_skill.py output/example/
+
+# 4. Done! Enhanced skill ready
+```
+
+**Time:** 10-30 minutes (scraping) + 60 seconds (enhancement)
+
+### Quick Testing Mode
+
+```bash
+# Test with just 5 pages
+python3 doc_scraper.py --url https://docs.example.com --name example --quick
+
+# Verify it worked
+cat output/example/SKILL.md
+ls output/example/references/
+
+# If good, scrape more pages
+python3 doc_scraper.py --url https://docs.example.com --name example --max-pages 100
+```
 
 ### Using Existing Data (Fast!)
 
 ```bash
-# 1. Use cached data + Local Enhancement
-python3 doc_scraper.py --config configs/godot.json --skip-scrape
-python3 enhance_skill_local.py output/godot/
+# Skip scraping, rebuild from cached data
+python3 doc_scraper.py --config configs/openai.json --skip-scrape
 
-# 2. Package
-python3 package_skill.py output/godot/
+# Optional: Enhance
+python3 enhance_skill_local.py output/openai/
 
-# 3. Done!
+# Package
+python3 package_skill.py output/openai/
 ```
 
-**Time:** 1-3 minutes (build) + 60 seconds (enhancement) = ~2-4 minutes total
-
-### Without Enhancement (Basic)
-
-```bash
-# 1. Scrape + Build (no enhancement)
-python3 doc_scraper.py --config configs/godot.json
-
-# 2. Package
-python3 package_skill.py output/godot/
-
-# 3. Done! (SKILL.md will be basic template)
-```
-
-**Time:** 20-40 minutes
-**Note:** SKILL.md will be generic - enhancement strongly recommended!
+**Time:** <2 minutes total
 
 ## 📋 Available Presets
 
-| Config | Framework | Description |
-|--------|-----------|-------------|
-| `godot.json` | Godot Engine | Game development |
-| `react.json` | React | UI framework |
-| `vue.json` | Vue.js | Progressive framework |
-| `django.json` | Django | Python web framework |
-| `fastapi.json` | FastAPI | Modern Python API |
+| Config | Framework | Description | Protection |
+|--------|-----------|-------------|------------|
+| `openai.json` | OpenAI | AI/LLM Documentation | Cloudflare |
+| `godot.json` | Godot Engine | Game development | None |
+| `react.json` | React | UI framework | None |
+| `vue.json` | Vue.js | Progressive framework | None |
+| `django.json` | Django | Python web framework | None |
+| `fastapi.json` | FastAPI | Modern Python API | None |
 
 ### Using Presets
 
 ```bash
+# OpenAI (automatically handles Cloudflare protection)
+python3 doc_scraper.py --config configs/openai.json
+
 # Godot
 python3 doc_scraper.py --config configs/godot.json
 
@@ -423,28 +493,100 @@ cat output/godot/references/index.md  # Categories
 
 ## 🐛 Troubleshooting
 
-### No Content Extracted?
-- Check your `main_content` selector
-- Try: `article`, `main`, `div[role="main"]`
-
-### Data Exists But Won't Use It?
+### "403 Forbidden" or "Access Denied"
+The site has anti-bot protection. The scraper should auto-detect and handle this:
 ```bash
-# Force re-scrape
-rm -rf output/myframework_data/
-python3 doc_scraper.py --config configs/myframework.json
+# Scraper will automatically try different strategies
+python3 doc_scraper.py --url https://docs.example.com --name example
+
+# If auto-detection fails, force a specific strategy
+python3 doc_scraper.py --url https://docs.example.com --name example --strategy undetected
 ```
 
-### Categories Not Good?
-Edit the config `categories` section with better keywords.
-
-### Want to Update Docs?
+### No Content Extracted
+Check your CSS selectors:
 ```bash
-# Delete old data
-rm -rf output/godot_data/
+# Test selectors manually
+python3 -c "
+from bs4 import BeautifulSoup
+import requests
+url = 'https://docs.example.com/page'
+soup = BeautifulSoup(requests.get(url).content, 'html.parser')
+print(soup.select_one('article'))  # Try different selectors
+"
+```
+
+Common selectors:
+- `article`
+- `main`
+- `div[role="main"]`
+- `.documentation-content`
+- `#content`
+
+### JavaScript-Rendered Content
+Some sites load content dynamically. The scraper will detect this:
+```bash
+# Auto-detection will use browser automation if needed
+python3 doc_scraper.py --url https://react-docs.com --name react
+
+# Force browser-based scraping
+python3 doc_scraper.py --url https://site.com --name site --strategy playwright
+```
+
+### Rate Limiting Issues
+```bash
+# Increase delay between requests (default 0.5s)
+# Edit your config file and set:
+"rate_limit": 2.0  # 2 seconds between requests
+```
+
+### Python 3.13+ Issues
+If you see "No module named 'distutils'":
+```bash
+# Install setuptools
+pip3 install setuptools>=70.0.0
+
+# Or use full requirements
+pip3 install -r requirements.txt
+```
+
+### Force Re-scrape
+```bash
+# Delete cached data
+rm -rf output/{name}_data/
 
 # Re-scrape
-python3 doc_scraper.py --config configs/godot.json
+python3 doc_scraper.py --url https://docs.example.com --name example
 ```
+
+### Test Protection Detection
+Always test first:
+```bash
+python3 doc_scraper.py --url https://example.com --test
+
+# Output shows:
+# - Protection type (Cloudflare, JavaScript, etc.)
+# - Recommended strategy
+# - Success likelihood
+```
+
+### Common Protection Bypass Issues
+
+**Cloudflare Challenge Loop:**
+```bash
+# Use undetected-chromedriver (most reliable)
+python3 doc_scraper.py --url https://site.com --name site --strategy undetected
+
+# If that fails, try FlareSolverr (requires Docker)
+docker run -d --name flaresolverr -p 8191:8191 ghcr.io/flaresolverr/flaresolverr:latest
+python3 doc_scraper.py --url https://site.com --name site --strategy flaresolverr
+```
+
+**CAPTCHA Required:**
+Unfortunately, CAPTCHAs require manual solving. Consider:
+- Using the site's API if available
+- Checking for alternative documentation sources
+- Using FlareSolverr which can sometimes bypass simple CAPTCHAs
 
 ## 📈 Performance
 
